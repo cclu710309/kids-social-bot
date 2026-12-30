@@ -1,12 +1,17 @@
 # =========================================================================
 # 🐦 小鳥幼兒園貼文神器
-# Current Version: v5.3.0 (2026.11.24 Build)｜🟣 Claude 協作版
+# Current Version: v5.4.0 (2026.12.30 Build)｜🟣 Claude 協作版
 #
 # 🧬 開發歷程 (AI 協作夥伴):
 #   ├─ v3.0.0 ~ v3.2.0 ── 🔵 Google Gemini 協作開發
 #   └─ v3.3.0 起 ──────── 🟣 Anthropic Claude 協作開發
 #
 # 📄 變更日誌 (Changelog):
+# [2026.12.30] v5.4.0 🟣Claude - 💬 口語化：
+#   文案改成「老師放學時在門口跟家長講話」的口氣，先講做了什麼、講完就停、不昇華；
+#   五種寫法（問句開頭／簡單對話／照順序講／一個小畫面／一句話講完）自動輪流，IG 與 FB 用不同寫法；
+#   細節由 AI 從照片裡找，老師不用多填；對話可寫簡單短句，不寫特定孩子的感人金句；
+#   文青詞出現時自動請 AI 修一次（老師關鍵字有用到的字不算）；發文紀錄改為開頭與結尾一起比對。
 # [2026.11.24] v5.3.0 🟣Claude - 🙈 名單提前：
 #   「本篇照片是哪些班級？」與未同意名單移到步驟 3（上傳照片之前），老師挑照片時就能先避開；
 #   合照或非用不可的照片，產生後在肖像權確認區用貼圖遮臉；確認區沿用步驟 3 的班級，不必再選。
@@ -54,6 +59,7 @@ import hmac
 import io
 import json
 import os
+import random
 import re
 import time
 import uuid
@@ -68,7 +74,7 @@ from google.genai import types as genai_types
 from PIL import Image, ImageFilter, ImageOps
 from pydantic import BaseModel
 
-APP_VERSION = "v5.3.0"
+APP_VERSION = "v5.4.0"
 MAX_FB_PHOTOS = 20
 STICKERS = {"笑臉": "smile", "星星": "star", "愛心": "heart", "花朵": "flower"}
 MAX_SELECTED = 10
@@ -93,26 +99,117 @@ LENGTH_RULES = {
     "一句話入魂 (極度精簡)": {
         "ig": "30～60 字",
         "fb": "60～100 字",
-        "style": "能用一個詞解決就不用一句話，能用一句話解決就絕對不寫一段話；洗鍊、直擊人心，請勿硬湊字數",
+        "style": "一兩句話講完就停，像隨口跟家長說一聲；請勿硬湊字數",
     },
     "微故事 (輕量精簡版)": {
         "ig": "80～120 字",
         "fb": "150～250 字",
-        "style": "以小故事敘事，最多拆成 2～3 個極短段落",
+        "style": "照當天發生的順序講給家長聽，最多拆成 2～3 個極短段落；沒東西可講就寫短一點",
     },
     "情境對話 (還原現場童言童語)": {
         "ig": "150 字以內",
         "fb": "250 字以內",
-        "style": "以引號重現現場童言童語的對話，再用一兩句收尾",
+        "style": "用兩三句簡單對話帶出活動，再用一句話交代做了什麼",
     },
 }
 
 BRAND_CONTEXT = """你是小鳥幼兒園的專業社群小編。
 【園所資料】小鳥幼兒園，位於台中市西區，招收 2–6 歲幼兒，品牌精神 everythingforkids。
 【五大教學特色】自然探索、藝術創作、生活自理、品格教育、主題教學。
-【品牌調性】精緻用心、高質感。讀者是台中在地 2–6 歲幼兒的家長，請用貼近台中在地家長的語感。
-【文字原則】精簡有力，能一句話說完不說一段，能一個詞說完不說一句；不堆疊形容詞、不說套話；
-自然帶入 everythingforkids（一切為了孩子）的精神，但不必每次都直接寫出這個字。"""
+【讀者】台中在地 2–6 歲幼兒的家長。
+【最重要的原則】口氣要像老師放學時在門口跟家長講話：親切、口語、簡單。唸出來會不好意思的句子就不要寫。"""
+
+# =========================================================================
+# 💬 口氣原則【v5.4.0】
+# =========================================================================
+VOICE_RULES = """
+【口氣原則（優先於語氣、教育價值等其他設定）】
+1. 第一句就講孩子做了什麼、用了什麼東西，不要先鋪陳氣氛或天氣。
+2. 從照片挑「一個」看得到的具體小畫面來寫（例如東西大到要用抱的、手上沾滿顏料），用它代替形容詞。
+   只寫照片或活動描述裡真的有的事，不要自己加情節。
+3. 用短句和平常講話的字。寫「藍色的米」，不寫「湛藍海洋」；寫「練平衡」，不寫「積累肌耐力與自信心」。
+   不用成語、對仗、排比。
+4. 要提學到什麼時，用半句白話帶過就好，也可以不提。
+5. 講完就停。結尾不要昇華、不要講道理、不要總結意義、不要祝福孩子成長。
+6. 對話可以寫，但只寫現場很自然的短句：老師的提問、大家一起回答、「哇！」「變紫色了！」。
+   不要寫「有個孩子說：『……』」這種特定孩子的感人金句（活動描述裡有寫到的話才可以引用）。
+7. emoji 整篇 1～2 個，驚嘆號整篇最多 2 個。
+8. 不要用這些詞：{banned}。
+9. IG 和 FB 要像分開寫的兩篇，不要同一句話換幾個字。
+"""
+
+BANNED_WORDS = [
+    "萌芽", "發芽", "指尖", "瞬間", "化身", "魔法", "綻放", "閃耀", "閃亮", "探索世界", "足跡",
+    "無限可能", "奧秘", "聚精會神", "湛藍", "廣袤", "繽紛", "悄悄", "童趣", "蛻變", "啟發", "滿載",
+]
+SPROUT_WORDS = {"萌芽", "發芽"}  # 真的在種東西時可以用
+FAKE_QUOTE = re.compile(r"(?:有個|有位|有一個|有一位|一個|一位)(?:孩子|小朋友|寶貝)[^。！？\n「]{0,10}(?:說|問|喊|回答)[^。！？\n「]{0,4}「")
+
+# 名稱: (寫法說明, 示範)
+WRITING_STYLES = {
+    "問句開頭": (
+        "用一個跟活動有關的簡單問題開頭，接著講孩子怎麼做。",
+        "動物被凍在冰塊裡了，怎麼辦？有人拿木槌敲，有人倒溫水，也有人用手慢慢摀🧊"),
+    "簡單對話": (
+        "用一兩句現場會出現的簡短問答開頭，再講做了什麼。",
+        "「紅色加藍色會變什麼？」「紫色！」手掌搓一搓，打開真的變了🎨"),
+    "照順序講": (
+        "照步驟一件一件講，最後講結果。",
+        "剪圖案、貼玻璃紙，再拿手電筒一照，牆上都是顏色✨"),
+    "一個小畫面": (
+        "只抓照片裡最有趣的一個小地方開頭，再補一句大家在玩什麼。",
+        "這顆骰子要用抱的才搬得動。大家排成一條路，再一個一個走過去🎲"),
+    "一句話講完": (
+        "一到兩句就結束，不解釋。",
+        "火山爆發了！粉紅色泡泡一直冒出來🌋"),
+}
+
+
+@st.cache_resource
+def recent_styles():
+  """最近用過的寫法（全站共用；重新部署後清空），讓每篇輪流換。"""
+  return []
+
+
+def pick_styles(text_length):
+  """挑出 (IG 寫法, FB 寫法)：兩邊不同，並避開最近兩篇用過的。"""
+  if text_length.startswith("情境對話"):
+    return "簡單對話", "簡單對話"
+  used = recent_styles()
+  fb_pool = [n for n in WRITING_STYLES if n != "一句話講完"]  # FB 篇幅較長
+  ig_pool = list(WRITING_STYLES) if text_length.startswith("一句話") else fb_pool
+
+  def choose(pool, avoid):
+    fresh = [n for n in pool if n not in avoid]
+    return random.choice(fresh or pool)
+
+  last = used[-2:]
+  ig = choose(ig_pool, [x[0] for x in last])
+  fb = choose(fb_pool, [ig] + [x[1] for x in last])
+  used.append((ig, fb))
+  del used[:-5]
+  return ig, fb
+
+
+def voice_block(text_length):
+  ig, fb = pick_styles(text_length)
+  lines = [VOICE_RULES.replace("{banned}", "、".join(BANNED_WORDS)), "【本篇寫法】"]
+  for plat, name in (("IG", ig), ("FB", fb)):
+    how, sample = WRITING_STYLES[name]
+    lines.append(f"- {plat}：{name}。{how}\n  口氣示範（只學口氣，不要照抄內容）：{sample}")
+  return "\n".join(lines)
+
+
+def style_problems(text, keywords=""):
+  """找出不口語的用詞；老師在關鍵字裡寫過的字、真的在種植物時的「發芽」不算。"""
+  text, keywords = text or "", keywords or ""
+  planting = any(w in text + keywords for w in ("種子", "種菜", "澆水", "盆栽", "豆", "菜", "植物"))
+  found = [w for w in BANNED_WORDS
+           if w in text and w not in keywords and not (w in SPROUT_WORDS and planting)]
+  if FAKE_QUOTE.search(text) and "「" not in keywords:
+    found.append("特定孩子說的話")
+  return found
+
 
 
 # =========================================================================
@@ -557,12 +654,18 @@ def history_prompt_block(rows):
   for row in rows[:10]:
     row = list(row) + [""] * 8
     date, kw, _ptype, _len, ig, _fb, tags = row[:7]
-    first = re.sub(r"\s+", " ", str(ig))[:40]
-    lines.append(f"- {str(date)[:10]}｜{kw}｜IG 開頭：{first}｜hashtag：{tags}")
+    kw = re.sub(r"\s+", " ", str(kw))[:40]
+    parts = []
+    for plat, raw in (("IG", ig), ("FB", _fb)):
+      body = re.sub(r"\s+", " ", strip_hashtag_lines(str(raw))).strip()
+      if body:
+        parts.append(f"{plat} 開頭：{body[:30]}／結尾：{body[-30:]}")
+    lines.append(f"- {str(date)[:10]}｜{kw}｜{'｜'.join(parts)}｜hashtag：{tags}")
   return (
       "\n【最近已發布的貼文（請避免重複）】\n"
       + "\n".join(lines)
-      + "\n請避免重複上述貼文的開頭句型、慣用詞與內容 hashtag（品牌標籤除外），讓每篇都有新鮮感。\n"
+      + "\n請避免重複上述貼文的開頭句型、結尾方式、慣用詞與內容 hashtag（品牌標籤除外）；\n"
+      "這些舊貼文有些寫得太文謅謅，只用來避免重複，不要學它們的口氣。\n"
   )
 
 
@@ -873,8 +976,9 @@ def settings_block(s):
 - 互動目標：{'、'.join(s['cta']) or '（無）'}
 
 【文案長度與風格】模式：「{s['text_length']}」——{rule['style']}
-- IG 文案：{rule['ig']}，含適量表情符號。
-- FB 文案：{rule['fb']}，溫馨敘述，適量表情符號。
+- IG 文案：{rule['ig']}。
+- FB 文案：{rule['fb']}。
+{voice_block(s['text_length'])}
 
 【撰寫原則】
 1. ig_text、fb_text 只放內文，「不要」寫任何 hashtag（系統會自動加在文末）。
@@ -983,6 +1087,33 @@ FB：{current['fb_body']}
 修改方向：{direction or '（未指定，請自由發揮出不同的寫法）'}
 仍請完整回傳 ig_text、fb_text、content_hashtags 三個欄位。
 """
+
+
+def polish_copy(api_key, data, keywords, targets=("ig", "fb")):
+  """文案出現不口語的用詞時，自動請 AI 改一次；改寫失敗就沿用原稿，不影響產出。"""
+  problems = {p: style_problems(data.get(f"{p}_text"), keywords) for p in targets}
+  if not any(problems.values()):
+    return data
+  words = "、".join(dict.fromkeys(w for p in targets for w in problems[p]))
+  prompt = f"""{BRAND_CONTEXT}
+{VOICE_RULES.replace("{banned}", "、".join(BANNED_WORDS))}
+【任務】下面兩篇文案有不夠口語的地方：{words}。
+請把有問題的句子改成平常講話的說法，其他句子盡量不動，字數差不多，不要增加沒有的情節。
+不寫孩子的名字，內文不放 hashtag。content_hashtags 原樣回傳。
+IG：{data.get('ig_text', '')}
+FB：{data.get('fb_text', '')}
+content_hashtags：{json.dumps(data.get('content_hashtags', []), ensure_ascii=False)}
+"""
+  try:
+    fixed, _ = call_gemini(api_key, [prompt], RewriteResult)
+  except Exception:
+    return data
+  out = dict(data)
+  for p in targets:
+    new = (fixed.get(f"{p}_text") or "").strip()
+    if problems[p] and new and len(style_problems(new, keywords)) < len(problems[p]):
+      out[f"{p}_text"] = new
+  return out
 
 
 # =========================================================================
@@ -1227,6 +1358,7 @@ if generate_btn:
         data, raw = call_gemini(api_key, [prompt] + api_images, AnalysisResult, status)
         del api_images
         gc.collect()
+        data = polish_copy(api_key, data, settings["keywords"])
 
         shots = set()
         for n in data.get("screenshots", []) or []:
@@ -1322,6 +1454,8 @@ if result:
             result["summary"], settings, current, target, direction, history_rows
         )
         data, raw = call_gemini(api_key, [prompt], RewriteResult, st.empty())
+        data = polish_copy(api_key, data, settings["keywords"],
+                           ("ig", "fb") if target == "both" else (target,))
         new = {
             "label": direction[:12] if direction else f"第 {len(result['versions']) + 1} 版",
             "ig_body": data["ig_text"] if target in ("both", "ig") else current["ig_body"],
